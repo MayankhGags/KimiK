@@ -1,0 +1,26 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+*.user
+*.suo
+*.cache
+*.tmp
+*.log
+
+# Visual Studio / VS Code / Rider
+.vs/
+.vscode/
+.idea/
+*.DotSettings.user
+
+# Test & publish artifacts
+TestResults/
+publish/
+artifacts/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
