@@ -59,20 +59,4 @@ public static class WordTimingEstimator
 
         return result;
     }
-
-    public static int FindActiveWordIndex(IReadOnlyList<LyricWord> words, TimeSpan position)
-    {
-        if (words.Count == 0)
-            return -1;
-        if (position < words[0].Start)
-            return -1;
-
-        for (int i = 0; i < words.Count; i++)
-        {
-            if (position < words[i].End)
-                return i;
-        }
-
-        return words.Count - 1;
-    }
 }

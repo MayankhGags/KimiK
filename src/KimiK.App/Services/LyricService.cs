@@ -26,7 +26,7 @@ public sealed class LyricService : IDisposable
         }
 
         // Key by artist+title so Chrome updating duration from 0s -> real length doesn't cancel/refetch lyrics!
-        string identity = $"{track.Artist.Trim().ToLowerInvariant()}|{track.Title.Trim().ToLowerInvariant()}";
+        string identity = track.IdentityKey;
         if (identity == _activeIdentity)
             return;
 

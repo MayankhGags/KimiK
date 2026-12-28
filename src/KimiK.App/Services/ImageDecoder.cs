@@ -1,54 +1,16 @@
-using KimiK.Core.Models;
-using KimiK.Core.Visuals;
 using SkiaSharp;
 
 namespace KimiK.App.Services;
 
 public static class ImageDecoder
 {
-    public static (byte[] Rgba, int Width, int Height) DecodeToRgbaThumbnail(byte[]? imageBytes, int maxDimension = 128)
-    {
-        if (imageBytes is null || imageBytes.Length == 0)
-            return (Array.Empty<byte>(), 0, 0);
+    public const int MaxImageDimension = 4096;
+    public const long MaxImagePixels = 16_777_216; // 16 MP hard cap (~64 MB RGBA max)
 
-        try
-        {
-            using var bitmap = SKBitmap.Decode(imageBytes);
-            if (bitmap is null || bitmap.Width <= 0 || bitmap.Height <= 0)
-                return (Array.Empty<byte>(), 0, 0);
+    public readonly record struct ThumbSignature(ulong DHash, byte AvgR, byte AvgG, byte AvgB);
 
-            int targetW = bitmap.Width;
-            int targetH = bitmap.Height;
-            if (Math.Max(targetW, targetH) > maxDimension)
-            {
-                float scale = maxDimension / (float)Math.Max(targetW, targetH);
-                targetW = Math.Max(1, (int)Math.Round(targetW * scale));
-                targetH = Math.Max(1, (int)Math.Round(targetH * scale));
-            }
-
-            var info = new SKImageInfo(targetW, targetH, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-            using var resized = new SKBitmap(info);
-            if (!bitmap.ScalePixels(resized, SKFilterQuality.Medium))
-                return (Array.Empty<byte>(), 0, 0);
-
-            return (resized.Bytes, resized.Width, resized.Height);
-        }
-        catch
-        {
-            return (Array.Empty<byte>(), 0, 0);
-        }
-    }
-
-    /// <summary>
-    /// Detects Chrome/Edge/browser fallback app icons emitted transiently by Windows GSMTC
-    /// when YouTube Music switches to the next song before real album art finishes loading.
-    /// </summary>
-    public static bool IsLikelyBrowserFallbackIcon(byte[]? imageBytes, string? sourceAppId)
-    {
-        if (imageBytes is null || imageBytes.Length == 0)
-            return false;
-
-        bool isBrowser = !string.IsNullOrEmpty(sourceAppId) && (
+    public static bool IsBrowserApp(string? sourceAppId) =>
+        !string.IsNullOrEmpty(sourceAppId) && (
             sourceAppId.Contains("chrome", StringComparison.OrdinalIgnoreCase) ||
             sourceAppId.Contains("msedge", StringComparison.OrdinalIgnoreCase) ||
             sourceAppId.Contains("brave", StringComparison.OrdinalIgnoreCase) ||
@@ -56,12 +18,115 @@ public static class ImageDecoder
             sourceAppId.Contains("vivaldi", StringComparison.OrdinalIgnoreCase) ||
             sourceAppId.Contains("firefox", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// Validates encoded image headers via SKCodec BEFORE allocating pixel memory,
+    /// preventing OOM decompression bombs from crafted Media Session thumbnails.
+    /// </summary>
+    public static SKBitmap? DecodeBoundedBitmap(byte[]? imageBytes, int maxDimension = MaxImageDimension, long maxPixels = MaxImagePixels)
+    {
+        if (imageBytes is null || imageBytes.Length == 0)
+            return null;
+
         try
         {
-            using var bmp = SKBitmap.Decode(imageBytes);
-            if (bmp is null || bmp.Width <= 0 || bmp.Height <= 0)
-                return false;
+            using var stream = new SKMemoryStream(imageBytes);
+            using var codec = SKCodec.Create(stream);
+            if (codec is null)
+                return null;
 
+            var srcInfo = codec.Info;
+            if (srcInfo.Width <= 0 || srcInfo.Height <= 0 ||
+                srcInfo.Width > maxDimension || srcInfo.Height > maxDimension ||
+                (long)srcInfo.Width * srcInfo.Height > maxPixels)
+            {
+                return null;
+            }
+
+            var targetInfo = new SKImageInfo(srcInfo.Width, srcInfo.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            var bitmap = new SKBitmap(targetInfo);
+            var result = codec.GetPixels(targetInfo, bitmap.GetPixels());
+            if (result is not SKCodecResult.Success and not SKCodecResult.IncompleteInput)
+            {
+                bitmap.Dispose();
+                return null;
+            }
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Computes a fast 64-bit difference hash + mean RGB signature to detect stale
+    /// previous-song artwork even when a browser re-encodes the same image bytes.
+    /// </summary>
+    public static ThumbSignature? ComputeThumbSignature(SKBitmap? src)
+    {
+        if (src is null || src.Width <= 0 || src.Height <= 0)
+            return null;
+
+        try
+        {
+            var info = new SKImageInfo(9, 8, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            using var sm = new SKBitmap(info);
+            if (!src.ScalePixels(sm, SKFilterQuality.Low))
+                return null;
+
+            ulong hash = 0;
+            int bit = 0;
+            int sumR = 0, sumG = 0, sumB = 0;
+            int count = 0;
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    var a = sm.GetPixel(x, y);
+                    var b = sm.GetPixel(x + 1, y);
+                    int lumaA = a.Red * 299 + a.Green * 587 + a.Blue * 114;
+                    int lumaB = b.Red * 299 + b.Green * 587 + b.Blue * 114;
+                    if (lumaA > lumaB)
+                        hash |= 1UL << bit;
+                    bit++;
+                    sumR += a.Red;
+                    sumG += a.Green;
+                    sumB += a.Blue;
+                    count++;
+                }
+            }
+
+            return new ThumbSignature(hash, (byte)(sumR / count), (byte)(sumG / count), (byte)(sumB / count));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static bool AreSignaturesSimilar(ThumbSignature a, ThumbSignature b)
+    {
+        int hamming = System.Numerics.BitOperations.PopCount(a.DHash ^ b.DHash);
+        if (hamming > 2)
+            return false;
+        return Math.Abs(a.AvgR - b.AvgR) <= 6 &&
+               Math.Abs(a.AvgG - b.AvgG) <= 6 &&
+               Math.Abs(a.AvgB - b.AvgB) <= 6;
+    }
+
+    /// <summary>
+    /// Detects Chrome/Edge/browser fallback app icons emitted transiently by Windows GSMTC
+    /// when YouTube Music switches to the next song before real album art finishes loading.
+    /// </summary>
+    public static bool IsLikelyBrowserFallbackIcon(SKBitmap? bmp, string? sourceAppId)
+    {
+        if (bmp is null || bmp.Width <= 0 || bmp.Height <= 0)
+            return false;
+
+        bool isBrowser = IsBrowserApp(sourceAppId);
+
+        try
+        {
             // Real album art is opaque in its corners; circular/rounded browser app icons have transparent corners!
             int w = bmp.Width;
             int h = bmp.Height;
@@ -127,42 +192,23 @@ public static class ImageDecoder
         }
     }
 
-    public static ColorPalette ExtractPaletteFromEncoded(byte[]? imageBytes)
-    {
-        var (rgba, w, h) = DecodeToRgbaThumbnail(imageBytes, 96);
-        return ColorExtractor.ExtractTwoColors(rgba, w, h);
-    }
-
-    public static SKBitmap? DecodeBitmap(byte[]? imageBytes)
-    {
-        if (imageBytes is null || imageBytes.Length == 0)
-            return null;
-        try
-        {
-            return SKBitmap.Decode(imageBytes);
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    public static SKBitmap? DecodeBitmap(byte[]? imageBytes) => DecodeBoundedBitmap(imageBytes);
 
     /// <summary>
     /// Crops widescreen/letterboxed YouTube Music thumbnails (e.g., 16:9 with uniform sidebars)
     /// into a clean square album cover so both the dock sleeve and spinning label look sharp.
     /// </summary>
-    public static byte[] NormalizeSquareCoverArt(byte[] imageBytes)
+    public static byte[] NormalizeSquareCoverArt(SKBitmap src, byte[] originalBytes)
     {
         try
         {
-            using var src = SKBitmap.Decode(imageBytes);
-            if (src is null || src.Width <= 0 || src.Height <= 0)
-                return imageBytes;
+            if (src.Width <= 0 || src.Height <= 0)
+                return originalBytes;
 
             // Already square (within 5%) — return untouched bytes!
             float ratio = src.Width / (float)src.Height;
             if (ratio >= 0.95f && ratio <= 1.05f)
-                return imageBytes;
+                return originalBytes;
 
             int side = Math.Min(src.Width, src.Height);
             int cropX = (src.Width - side) / 2;
@@ -177,11 +223,11 @@ public static class ImageDecoder
             }
             using var img = SKImage.FromBitmap(cropped);
             using var data = img.Encode(SKEncodedImageFormat.Png, 95);
-            return data is not null ? data.ToArray() : imageBytes;
+            return data is not null ? data.ToArray() : originalBytes;
         }
         catch
         {
-            return imageBytes;
+            return originalBytes;
         }
     }
 }

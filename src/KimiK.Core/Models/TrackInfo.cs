@@ -20,8 +20,13 @@ public sealed record TrackInfo(
 {
     public string TrackKey => BuildTrackKey(Artist, Title, Duration);
 
+    public string IdentityKey => BuildIdentityKey(Artist, Title);
+
+    public static string BuildIdentityKey(string artist, string title) =>
+        $"{artist.Trim().ToLowerInvariant()}|{title.Trim().ToLowerInvariant()}";
+
     public static string BuildTrackKey(string artist, string title, TimeSpan duration) =>
-        $"{artist.Trim().ToLowerInvariant()}|{title.Trim().ToLowerInvariant()}|{(int)Math.Round(duration.TotalSeconds)}";
+        $"{BuildIdentityKey(artist, title)}|{(int)Math.Round(duration.TotalSeconds)}";
 
     public bool HasTrack => !string.IsNullOrWhiteSpace(Title) || !string.IsNullOrWhiteSpace(Artist);
 

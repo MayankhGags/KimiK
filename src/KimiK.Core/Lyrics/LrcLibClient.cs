@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using KimiK.Core.Models;
@@ -38,12 +37,14 @@ public sealed partial class LrcLibClient : IDisposable
         public string? PlainLyrics { get; set; }
     }
 
+    private const int MaxResponseBytes = 2_000_000;
+
     public LrcLibClient(HttpClient? httpClient = null)
     {
         if (httpClient is null)
         {
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("KimiK/3.0 (personal-desktop-app)");
+            _http.DefaultRequestHeaders.UserAgent.ParseAdd("KimiK/1.0.0 (+https://github.com/MayankhGags/KimiK)");
             _ownsHttp = true;
         }
         else
@@ -115,7 +116,7 @@ public sealed partial class LrcLibClient : IDisposable
 
             if (response.IsSuccessStatusCode)
             {
-                var payload = await response.Content.ReadFromJsonAsync<LrcLibResponse>(cancellationToken: ct);
+                var payload = await ReadBoundedJsonAsync<LrcLibResponse>(response, ct);
                 var mapped = MapPayload(payload, track.Duration);
                 if (mapped.Status == LyricStatus.Synced)
                     return mapped;
@@ -152,7 +153,7 @@ public sealed partial class LrcLibClient : IDisposable
             var retry = await SearchFallbackAsync(cleanTitle, rawArtist, duration, ct);
             if (retry.Status == LyricStatus.Synced)
                 return retry;
-            if (found.Status == LyricStatus.NotFound)
+            if (found.Status == LyricStatus.NotFound || retry.Status == LyricStatus.Error)
                 found = retry;
         }
 
@@ -165,7 +166,7 @@ public sealed partial class LrcLibClient : IDisposable
             var swapped = await SearchFallbackAsync(right, left, duration, ct);
             if (swapped.Status == LyricStatus.Synced)
                 return swapped;
-            if (found.Status == LyricStatus.NotFound)
+            if (found.Status == LyricStatus.NotFound || swapped.Status == LyricStatus.Error)
                 found = swapped;
         }
 
@@ -180,12 +181,14 @@ public sealed partial class LrcLibClient : IDisposable
             var titleOnly = await SearchFallbackAsync(cleanTitle, string.Empty, duration, ct, minScore: duration.TotalSeconds >= 10 ? 90 : 75);
             if (titleOnly.Status == LyricStatus.Synced)
                 return titleOnly;
+            if (found.Status == LyricStatus.NotFound && titleOnly.Status == LyricStatus.Error)
+                found = titleOnly;
         }
 
         return found;
     }
 
-    private async Task<LyricResult> SearchFallbackAsync(string cleanTitle, string cleanArtist, TimeSpan duration, CancellationToken ct, double minScore = 10)
+    private async Task<LyricResult> SearchFallbackAsync(string cleanTitle, string cleanArtist, TimeSpan duration, CancellationToken ct, double minScore = 50)
     {
         var q = $"{cleanArtist} {cleanTitle}".Trim();
         if (string.IsNullOrEmpty(q))
@@ -193,22 +196,55 @@ public sealed partial class LrcLibClient : IDisposable
 
         var url = $"https://lrclib.net/api/search?q={Uri.EscapeDataString(q)}";
         using var response = await _http.GetAsync(url, ct);
-        if (!response.IsSuccessStatusCode)
+        if (response.StatusCode == HttpStatusCode.NotFound)
             return LyricResult.Empty(LyricStatus.NotFound, "No synced lyrics found for this track");
+        if (!response.IsSuccessStatusCode)
+            return LyricResult.Empty(LyricStatus.Error, $"Lyrics search returned HTTP {(int)response.StatusCode}");
 
-        var items = await response.Content.ReadFromJsonAsync<List<LrcLibResponse>>(cancellationToken: ct);
+        var items = await ReadBoundedJsonAsync<List<LrcLibResponse>>(response, ct);
         if (items is null || items.Count == 0)
             return LyricResult.Empty(LyricStatus.NotFound, "No synced lyrics found for this track");
 
-        var best = items
+        var scored = items
+            .Where(item => TitleMatches(item.TrackName, cleanTitle))
             .Select(item => (Item: item, Score: ScoreCandidate(item, cleanTitle, cleanArtist, duration)))
             .OrderByDescending(x => x.Score)
-            .First();
+            .FirstOrDefault();
 
-        if (best.Score < minScore)
+        if (scored.Item is null || scored.Score < minScore)
             return LyricResult.Empty(LyricStatus.NotFound, "No synced lyrics found for this track");
 
-        return MapPayload(best.Item, duration);
+        return MapPayload(scored.Item, duration);
+    }
+
+    private static bool TitleMatches(string? candidateTitle, string targetTitle)
+    {
+        var tTitle = targetTitle.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(tTitle))
+            return true;
+        var cTitle = CleanTitle(candidateTitle ?? string.Empty).ToLowerInvariant();
+        return !string.IsNullOrEmpty(cTitle) && (cTitle == tTitle || cTitle.Contains(tTitle) || tTitle.Contains(cTitle));
+    }
+
+    private static async Task<T?> ReadBoundedJsonAsync<T>(HttpResponseMessage response, CancellationToken ct)
+    {
+        if (response.Content.Headers.ContentLength is long len && len > MaxResponseBytes)
+            throw new InvalidDataException("Lyrics response exceeded size limit.");
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var ms = new MemoryStream();
+        var buffer = new byte[16384];
+        int total = 0;
+        int read;
+        while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+        {
+            total += read;
+            if (total > MaxResponseBytes)
+                throw new InvalidDataException("Lyrics response exceeded size limit.");
+            ms.Write(buffer, 0, read);
+        }
+        ms.Position = 0;
+        return await System.Text.Json.JsonSerializer.DeserializeAsync<T>(ms, cancellationToken: ct);
     }
 
     private static double ScoreCandidate(LrcLibResponse candidate, string targetTitle, string targetArtist, TimeSpan targetDuration)

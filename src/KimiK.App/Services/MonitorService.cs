@@ -99,7 +99,6 @@ public static class MonitorService
 public static class FullscreenDetector
 {
     private static readonly uint CurrentProcessId = (uint)Environment.ProcessId;
-    private static readonly StringBuilder ClassBuf = new(128);
 
     public static bool IsFullscreenGameOrExclusiveAppRunning()
     {
@@ -194,21 +193,28 @@ public static class FullscreenDetector
 
     private static bool IsShellProcessOrDesktopClass(IntPtr hwnd, uint pid)
     {
-        ClassBuf.Clear();
-        int len = Win32.GetClassName(hwnd, ClassBuf, ClassBuf.Capacity);
+        var classBuf = new StringBuilder(128);
+        int len = Win32.GetClassName(hwnd, classBuf, classBuf.Capacity);
         if (len > 0)
         {
-            string cls = ClassBuf.ToString();
+            string cls = classBuf.ToString();
             if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
                 return true;
         }
 
-        using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
-        string name = proc.ProcessName;
-        return name.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
-               name.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
-               name.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
-               name.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
-               name.Equals("LockApp", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+            string name = proc.ProcessName;
+            return name.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("LockApp", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException)
+        {
+            return false; // Window process exited mid-enumeration
+        }
     }
 }

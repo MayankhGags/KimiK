@@ -45,6 +45,7 @@ public partial class CoverViewWindow : Window
     private bool _loading = true;
     private bool _drawerOpen;
     private bool _hudHovered;
+    private bool _transportBusy;
     private bool _lastStartWithWindows;
     private TrackInfo _lastTrack = TrackInfo.Empty;
     private TimeSpan _lastPos = TimeSpan.Zero;
@@ -362,9 +363,18 @@ public partial class CoverViewWindow : Window
         bool startWin = ChkStartWithWindows.IsChecked == true;
         if (startWin != _lastStartWithWindows)
         {
-            _lastStartWithWindows = startWin;
-            _settings.StartWithWindows = startWin;
-            StartupService.SetEnabled(startWin);
+            if (StartupService.SetEnabled(startWin))
+            {
+                _lastStartWithWindows = startWin;
+                _settings.StartWithWindows = startWin;
+            }
+            else
+            {
+                _loading = true;
+                ChkStartWithWindows.IsChecked = _lastStartWithWindows;
+                _loading = false;
+                TxtTopStatus.Text = "Could not update startup setting";
+            }
         }
 
         EmitSettings();
@@ -533,6 +543,10 @@ public partial class CoverViewWindow : Window
 
     private async void OnKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
+        // Never hijack standard OS/app shortcuts like Ctrl+C, Ctrl+L, or Alt+key
+        if (Keyboard.Modifiers != ModifierKeys.None)
+            return;
+
         // Let focused sliders/buttons handle Space and Arrow keys natively (no double-firing!)
         bool interactiveFocused = e.OriginalSource is System.Windows.Controls.Primitives.RangeBase or
                                   System.Windows.Controls.Primitives.ButtonBase;
@@ -540,13 +554,13 @@ public partial class CoverViewWindow : Window
         switch (e.Key)
         {
             case Key.Space when !interactiveFocused:
-                await _media.TogglePlayPauseAsync();
+                await RunTransportAsync(_media.TogglePlayPauseAsync);
                 break;
             case Key.Left when e.OriginalSource is not System.Windows.Controls.Primitives.RangeBase:
-                await _media.SeekRelativeAsync(TimeSpan.FromSeconds(-15));
+                await RunTransportAsync(() => _media.SeekRelativeAsync(TimeSpan.FromSeconds(-15)));
                 break;
             case Key.Right when e.OriginalSource is not System.Windows.Controls.Primitives.RangeBase:
-                await _media.SeekRelativeAsync(TimeSpan.FromSeconds(15));
+                await RunTransportAsync(() => _media.SeekRelativeAsync(TimeSpan.FromSeconds(15)));
                 break;
             case Key.D1:
                 _settings.VinylScene = VinylScene.Hygge; EmitSettings(); break;
@@ -581,13 +595,28 @@ public partial class CoverViewWindow : Window
         }
     }
 
+    private async Task RunTransportAsync(Func<Task> action)
+    {
+        if (_transportBusy)
+            return;
+        _transportBusy = true;
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _transportBusy = false;
+        }
+    }
+
     private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     private void OnHideClick(object sender, RoutedEventArgs e) => Hide();
-    private async void OnPrev(object sender, RoutedEventArgs e) => await _media.SkipPreviousAsync();
-    private async void OnBack15(object sender, RoutedEventArgs e) => await _media.SeekRelativeAsync(TimeSpan.FromSeconds(-15));
-    private async void OnPlayPause(object sender, RoutedEventArgs e) => await _media.TogglePlayPauseAsync();
-    private async void OnForward15(object sender, RoutedEventArgs e) => await _media.SeekRelativeAsync(TimeSpan.FromSeconds(15));
-    private async void OnNext(object sender, RoutedEventArgs e) => await _media.SkipNextAsync();
+    private async void OnPrev(object sender, RoutedEventArgs e) => await RunTransportAsync(_media.SkipPreviousAsync);
+    private async void OnBack15(object sender, RoutedEventArgs e) => await RunTransportAsync(() => _media.SeekRelativeAsync(TimeSpan.FromSeconds(-15)));
+    private async void OnPlayPause(object sender, RoutedEventArgs e) => await RunTransportAsync(_media.TogglePlayPauseAsync);
+    private async void OnForward15(object sender, RoutedEventArgs e) => await RunTransportAsync(() => _media.SeekRelativeAsync(TimeSpan.FromSeconds(15)));
+    private async void OnNext(object sender, RoutedEventArgs e) => await RunTransportAsync(_media.SkipNextAsync);
 
     private static BitmapImage? LoadBitmapImage(byte[]? bytes)
     {
@@ -599,6 +628,7 @@ public partial class CoverViewWindow : Window
             var img = new BitmapImage();
             img.BeginInit();
             img.CacheOption = BitmapCacheOption.OnLoad;
+            img.DecodePixelWidth = 96; // 2x HiDPI for the 46x46 dock thumbnail
             img.StreamSource = ms;
             img.EndInit();
             img.Freeze();

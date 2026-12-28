@@ -15,7 +15,7 @@ public sealed class NativeWallpaperHost : IDisposable
 {
     private readonly MonitorInfo _monitor;
     private readonly VinylSceneRenderer _renderer = new();
-    private readonly SKSurface _surface;
+    private readonly SKSurface? _surface;
     private readonly SKImageInfo _imageInfo;
     private readonly IntPtr _memDc;
     private readonly IntPtr _dibBitmap;
@@ -60,23 +60,37 @@ public sealed class NativeWallpaperHost : IDisposable
 
         // Allocate a persistent kernel DIBSection mapped directly to SkiaSharp's canvas (zero-copy BitBlt!)
         IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
+        IntPtr dibBits = IntPtr.Zero;
         try
         {
             _memDc = Win32.CreateCompatibleDC(screenDc);
-            _dibBitmap = Win32.CreateDIBSection(screenDc, ref bmi, 0 /* DIB_RGB_COLORS */, out IntPtr dibBits, IntPtr.Zero, 0);
-            _oldBitmap = Win32.SelectObject(_memDc, _dibBitmap);
-            _surface = SKSurface.Create(_imageInfo, dibBits, monitor.Width * 4);
+            if (_memDc != IntPtr.Zero)
+            {
+                _dibBitmap = Win32.CreateDIBSection(screenDc, ref bmi, 0 /* DIB_RGB_COLORS */, out dibBits, IntPtr.Zero, 0);
+                if (_dibBitmap != IntPtr.Zero && dibBits != IntPtr.Zero)
+                {
+                    _oldBitmap = Win32.SelectObject(_memDc, _dibBitmap);
+                    _surface = SKSurface.Create(_imageInfo, dibBits, monitor.Width * 4);
+                }
+            }
         }
         finally
         {
-            Win32.ReleaseDC(IntPtr.Zero, screenDc);
+            if (screenDc != IntPtr.Zero)
+                Win32.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        _wndProc = WindowProc;
+        if (_surface is null)
+        {
+            CleanupGdi();
+            return;
         }
 
         // Start cleanly in espresso tone so the first WM_PAINT never flashes black/garbage
         _surface.Canvas.Clear(new SKColor(0x12, 0x0E, 0x0B));
         _surface.Canvas.Flush();
 
-        _wndProc = WindowProc;
         CreateAndAttach();
     }
 
@@ -192,7 +206,7 @@ public sealed class NativeWallpaperHost : IDisposable
 
     public void ReassertZOrderIfNeeded()
     {
-        if (_disposed)
+        if (_disposed || _surface is null)
             return;
 
         if (!_attached || _hwnd == IntPtr.Zero || !Win32.IsWindow(_hwnd) || !Win32.IsWindow(_hostHwnd))
@@ -220,7 +234,7 @@ public sealed class NativeWallpaperHost : IDisposable
 
     public void RenderFrame(VinylRenderState state)
     {
-        if (_disposed || !_attached || _hwnd == IntPtr.Zero)
+        if (_disposed || !_attached || _hwnd == IntPtr.Zero || _surface is null)
             return;
 
         bool fullRedraw = _renderer.RenderDirty(_surface.Canvas, _imageInfo, state, _dirtyRects);
@@ -277,13 +291,9 @@ public sealed class NativeWallpaperHost : IDisposable
             Win32.RedrawWindow(_hostHwnd, IntPtr.Zero, IntPtr.Zero, Win32.RDW_INVALIDATE | Win32.RDW_ERASE | Win32.RDW_ALLCHILDREN | Win32.RDW_UPDATENOW);
     }
 
-    public void Dispose()
+    private void CleanupGdi()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-        CleanupHwnd();
-        _surface.Dispose();
+        _surface?.Dispose();
         if (_memDc != IntPtr.Zero)
         {
             if (_oldBitmap != IntPtr.Zero)
@@ -292,6 +302,15 @@ public sealed class NativeWallpaperHost : IDisposable
         }
         if (_dibBitmap != IntPtr.Zero)
             Win32.DeleteObject(_dibBitmap);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        CleanupHwnd();
+        CleanupGdi();
         _renderer.Dispose();
     }
 }

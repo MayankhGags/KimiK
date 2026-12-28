@@ -7,6 +7,7 @@ namespace KimiK.Core.Lyrics;
 
 public sealed class LyricCache
 {
+    private const int MaxCachedFiles = 500;
     private readonly string _cacheDir;
     private readonly Func<DateTimeOffset> _clock;
     private readonly TimeSpan _negativeTtl;
@@ -87,6 +88,8 @@ public sealed class LyricCache
 
     public async Task SaveAsync(string trackKey, LyricResult result, CancellationToken ct = default)
     {
+        var path = GetPathForKey(trackKey);
+        var tempPath = path + ".tmp";
         try
         {
             Directory.CreateDirectory(_cacheDir);
@@ -106,18 +109,46 @@ public sealed class LyricCache
                             w.Text)).ToList()
                         : null)).ToList());
 
-            var path = GetPathForKey(trackKey);
-            var tempPath = path + ".tmp";
             await using (var stream = File.Create(tempPath))
             {
                 await JsonSerializer.SerializeAsync(stream, entry, JsonOptions, ct);
             }
             File.Move(tempPath, path, overwrite: true);
+            PruneCacheIfNeeded();
         }
         catch
         {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             // Caching failure should never disrupt playback or display.
         }
+    }
+
+    private void PruneCacheIfNeeded()
+    {
+        try
+        {
+            var dir = new DirectoryInfo(_cacheDir);
+            if (!dir.Exists)
+                return;
+
+            // Remove stale temp files left by crashes or cancellations
+            foreach (var tmp in dir.EnumerateFiles("*.tmp"))
+            {
+                if ((_clock() - tmp.LastWriteTimeUtc) > TimeSpan.FromMinutes(10))
+                    try { tmp.Delete(); } catch { }
+            }
+
+            var files = dir.GetFiles("*.json");
+            if (files.Length <= MaxCachedFiles)
+                return;
+
+            int toRemove = files.Length - MaxCachedFiles;
+            foreach (var old in files.OrderBy(f => f.LastWriteTimeUtc).Take(toRemove))
+            {
+                try { old.Delete(); } catch { }
+            }
+        }
+        catch { }
     }
 
     private string GetPathForKey(string trackKey)
