@@ -11,11 +11,9 @@ public sealed record VinylRenderState(
     SKBitmap? CoverArt,
     IReadOnlyList<SKBitmap> RecentCovers,
     float SpinAngleDegrees,
-    float TonearmProgress,
     float TrackProgress,
     bool IsPlaying,
     string ActiveLyricLine,
-    string PreviousLyricLine,
     float Pulse,
     float TimeSeconds,
     float CozyWarmth = 0.45f,
@@ -146,7 +144,6 @@ public sealed class VinylSceneRenderer : IDisposable
     private string _lastTrackKey = string.Empty;
     private string _displayedLine = string.Empty;
     private string _outgoingLine = string.Empty;
-    private string _fadingPrevLine = string.Empty;
     private float _lyricTransition = 1f;
     private float _lastRenderTime;
     private bool _lyricDirtyPending = true;
@@ -162,7 +159,6 @@ public sealed class VinylSceneRenderer : IDisposable
     private string _wrapKey = string.Empty;
     private List<string> _dispLines = new();
     private List<string> _outLines = new();
-    private List<string> _fadeLines = new();
     private string _metaCacheKey = string.Empty;
     private string _cachedPosterTitle = string.Empty;
     private string _cachedPosterArtist = string.Empty;
@@ -676,7 +672,6 @@ public sealed class VinylSceneRenderer : IDisposable
         if (trackKey != _lastTrackKey)
         {
             _lastTrackKey = trackKey;
-            _fadingPrevLine = string.Empty;
             _outgoingLine = string.Empty;
             _displayedLine = incoming;
             _lyricTransition = 1f;
@@ -688,7 +683,6 @@ public sealed class VinylSceneRenderer : IDisposable
 
         if (incoming != _displayedLine)
         {
-            _fadingPrevLine = _outgoingLine;
             _outgoingLine = _displayedLine;
             _displayedLine = incoming;
             _lyricTransition = 0f;
@@ -1118,11 +1112,10 @@ public sealed class VinylSceneRenderer : IDisposable
     {
         float fontSize = Math.Clamp(h * 0.036f, 20f, 34f);
         var inkBase = isNight ? new SKColor(0x30, 0x20, 0x16) : new SKColor(0x34, 0x2C, 0x24);
-        var prevBase = isNight ? new SKColor(0x46, 0x30, 0x22) : new SKColor(0x4E, 0x44, 0x39);
 
         DrawTransitioningLyricBlock(
-            canvas, w * 0.175f, h * 0.275f, w * 0.26f, fontSize, inkBase, prevBase,
-            balanced: true, outShiftFactor: 1.28f, inSlidePx: 18f, inBlurMax: 3.0f);
+            canvas, w * 0.175f, h * 0.275f, w * 0.26f, fontSize, inkBase,
+            balanced: true, inSlidePx: 18f, inBlurMax: 3.0f);
     }
 
     private static SKRect MapNormRect(SKRect norm, float dx, float dy, float dw, float dh) =>
@@ -1260,7 +1253,6 @@ public sealed class VinylSceneRenderer : IDisposable
         float fontSize = Math.Clamp(r.Height * 0.088f, 16f, 30f);
 
         var inkBase = new SKColor(0x22, 0x19, 0x12);
-        var prevBase = new SKColor(0x4E, 0x3C, 0x2E);
 
         // Quiet editorial micro-rule & cached track metadata at bottom of the parchment poster
         if (track.HasTrack)
@@ -1305,14 +1297,14 @@ public sealed class VinylSceneRenderer : IDisposable
         }
 
         DrawTransitioningLyricBlock(
-            canvas, cx, lyricY, maxW, fontSize, inkBase, prevBase,
-            balanced: true, outShiftFactor: 1.55f, inSlidePx: 14f, inBlurMax: 2.2f);
+            canvas, cx, lyricY, maxW, fontSize, inkBase,
+            balanced: true, inSlidePx: 14f, inBlurMax: 2.2f);
         canvas.Restore();
     }
 
     private void EnsureWrappedLines(float maxW, float fontSize, bool balanced)
     {
-        string key = $"{balanced}|{maxW:F0}|{fontSize:F1}|{_displayedLine}|{_outgoingLine}|{_fadingPrevLine}";
+        string key = $"{balanced}|{maxW:F0}|{fontSize:F1}|{_displayedLine}|{_outgoingLine}";
         if (key == _wrapKey)
             return;
         _wrapKey = key;
@@ -1324,16 +1316,12 @@ public sealed class VinylSceneRenderer : IDisposable
         _outLines = string.IsNullOrWhiteSpace(_outgoingLine)
             ? new List<string>()
             : (balanced ? TextLayoutHelpers.WrapBalanced(_outgoingLine, measure, maxW) : TextLayoutHelpers.WrapText(_outgoingLine, measure, maxW));
-        measure.TextSize = fontSize * 0.66f;
-        _fadeLines = string.IsNullOrWhiteSpace(_fadingPrevLine)
-            ? new List<string>()
-            : TextLayoutHelpers.WrapText(_fadingPrevLine, measure, maxW);
     }
 
     private void DrawTransitioningLyricBlock(
         SKCanvas canvas, float cx, float cy, float maxW, float fontSize,
-        SKColor inkBase, SKColor prevBase, bool balanced,
-        float outShiftFactor, float inSlidePx, float inBlurMax)
+        SKColor inkBase, bool balanced,
+        float inSlidePx, float inBlurMax)
     {
         EnsureWrappedLines(maxW, fontSize, balanced);
         float t = TextLayoutHelpers.EaseOutCubic(_lyricTransition);

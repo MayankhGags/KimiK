@@ -69,6 +69,29 @@ public class SettingsStoreTests : IDisposable
         Assert.Equal(VinylLyricMode.Vellum, loaded.GetVinylLyricMode(VinylScene.Hygge));
     }
 
+    [Fact]
+    public void Load_OutOfRangeAndInvalidEnums_AreClampedAndReset()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        File.WriteAllText(_path, """
+            {
+              "cozyWarmth": 99.5,
+              "lyricOffsetMs": -50000,
+              "vinylScene": 999,
+              "vinylFraming": -5,
+              "frameRateMode": 42
+            }
+            """);
+
+        var loaded = new SettingsStore(_path).Load();
+
+        Assert.Equal(1.0, loaded.CozyWarmth);
+        Assert.Equal(-2500, loaded.LyricOffsetMs);
+        Assert.Equal(VinylScene.Hygge, loaded.VinylScene);
+        Assert.Equal(VinylFraming.Wide, loaded.VinylFraming);
+        Assert.Equal(FrameRateMode.Auto, loaded.FrameRateMode);
+    }
+
     public void Dispose()
     {
         var dir = Path.GetDirectoryName(_path);

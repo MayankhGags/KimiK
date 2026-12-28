@@ -12,6 +12,8 @@ public static partial class LrcParser
     [GeneratedRegex(@"<(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?>\s*([^<]+)")]
     private static partial Regex InlineWordRegex();
 
+    private const int MaxParsedEntries = 2000;
+
     public static IReadOnlyList<LyricLine> Parse(string? lrcContent, TimeSpan trackDuration)
     {
         if (string.IsNullOrWhiteSpace(lrcContent))
@@ -22,6 +24,9 @@ public static partial class LrcParser
 
         foreach (var rawLine in rawLines)
         {
+            if (entries.Count >= MaxParsedEntries)
+                break;
+
             var matches = TimestampRegex().Matches(rawLine);
             if (matches.Count == 0)
                 continue;
@@ -33,6 +38,8 @@ public static partial class LrcParser
 
             foreach (Match match in matches)
             {
+                if (entries.Count >= MaxParsedEntries)
+                    break;
                 var ts = ParseTimestamp(match);
                 entries.Add((ts, text));
             }

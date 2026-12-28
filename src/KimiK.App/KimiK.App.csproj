@@ -12,6 +12,10 @@
     <ApplicationIcon>Assets\kimik.ico</ApplicationIcon>
     <RootNamespace>KimiK.App</RootNamespace>
     <AssemblyName>KimiK</AssemblyName>
+    <Version>1.0.0</Version>
+    <Authors>MAYANKH GOGOI</Authors>
+    <Copyright>Copyright (c) 2026 MAYANKH GOGOI</Copyright>
+    <RepositoryUrl>https://github.com/MayankhGags/KimiK</RepositoryUrl>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,7 +25,6 @@
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="SkiaSharp" Version="2.88.8" />
-    <PackageReference Include="SkiaSharp.Views.WPF" Version="2.88.8" />
   </ItemGroup>
 
   <ItemGroup>

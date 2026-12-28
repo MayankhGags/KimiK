@@ -60,6 +60,11 @@ public partial class App : System.Windows.Application
             if (args.ExceptionObject is Exception ex)
                 LogCrash(ex);
         };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            LogCrash(args.Exception);
+            args.SetObserved();
+        };
 
         _singleInstance = new Mutex(true, @"Local\KimiK_SingleInstance_Mutex", out bool isNew);
         if (!isNew)
@@ -76,6 +81,7 @@ public partial class App : System.Windows.Application
         _lyrics = new LyricService();
 
         _media.TrackChanged += OnTrackChanged;
+        _media.StatusMessage += msg => LogInfo(msg);
         _lyrics.LyricsChanged += _ => Dispatcher.InvokeAsync(() =>
         {
             PushStaticRenderFrame();
@@ -321,30 +327,26 @@ public partial class App : System.Windows.Application
             UpdateUiSnapshot();
     }
 
-    private (string Active, string Prev) ResolveCurrentLyrics(TimeSpan pos)
+    private string ResolveCurrentLyric(TimeSpan pos)
     {
         var lyricState = _lyrics.CurrentLyrics;
         if (lyricState.Status != LyricStatus.Synced || lyricState.Lines.Count == 0)
-            return (string.Empty, string.Empty);
+            return string.Empty;
 
         int idx = LrcParser.FindActiveLineIndex(lyricState.Lines, pos, _settings.LyricOffsetMs);
-        if (idx < 0)
-            return (string.Empty, string.Empty);
-
-        string prev = idx > 0 ? lyricState.Lines[idx - 1].Text : string.Empty;
-        return (lyricState.Lines[idx].Text, prev);
+        return idx < 0 ? string.Empty : lyricState.Lines[idx].Text;
     }
 
     private void PushStaticRenderFrame()
     {
         var track = _media.CurrentTrack;
         var pos = track.EstimatePosition(DateTimeOffset.UtcNow);
-        var (activeLine, prevLine) = ResolveCurrentLyrics(pos);
+        string activeLine = ResolveCurrentLyric(pos);
         float trackProg = track.Duration > TimeSpan.Zero
             ? (float)Math.Clamp(pos.TotalSeconds / track.Duration.TotalSeconds, 0.0, 1.0)
             : 0f;
 
-        _playback.StepFrame(0f, trackProg, track.Status == MediaPlaybackState.Playing, activeLine, prevLine, (float)_clock.Elapsed.TotalSeconds);
+        _playback.StepFrame(0f, trackProg, track.Status == MediaPlaybackState.Playing, activeLine, (float)_clock.Elapsed.TotalSeconds);
         var state = _playback.BuildRenderState(_settings);
 
         if (MainWindowVisible)
@@ -378,12 +380,12 @@ public partial class App : System.Windows.Application
         var nowUtc = DateTimeOffset.UtcNow;
         var track = _media.CurrentTrack;
         var pos = track.EstimatePosition(nowUtc);
-        var (activeLine, prevLine) = ResolveCurrentLyrics(pos);
+        string activeLine = ResolveCurrentLyric(pos);
         float trackProg = track.Duration > TimeSpan.Zero
             ? (float)Math.Clamp(pos.TotalSeconds / track.Duration.TotalSeconds, 0.0, 1.0)
             : 0f;
 
-        _playback.StepFrame(_audio.LatestFrame.Pulse, trackProg, track.Status == MediaPlaybackState.Playing, activeLine, prevLine, t);
+        _playback.StepFrame(_audio.LatestFrame.Pulse, trackProg, track.Status == MediaPlaybackState.Playing, activeLine, t);
         var state = _playback.BuildRenderState(_settings);
 
         if (MainWindowVisible)
@@ -459,7 +461,13 @@ public partial class App : System.Windows.Application
         Shutdown();
     }
 
-    private static void LogCrash(Exception ex)
+    private const long MaxLogBytes = 256 * 1024;
+
+    private static void LogInfo(string message) => WriteLogLine($"[{DateTimeOffset.Now:O}] INFO: {message}\n");
+
+    private static void LogCrash(Exception ex) => WriteLogLine($"[{DateTimeOffset.Now:O}] {ex}\n\n");
+
+    private static void WriteLogLine(string line)
     {
         try
         {
@@ -467,9 +475,14 @@ public partial class App : System.Windows.Application
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "KimiK");
             System.IO.Directory.CreateDirectory(dir);
-            System.IO.File.AppendAllText(
-                System.IO.Path.Combine(dir, "crash.log"),
-                $"[{DateTimeOffset.Now:O}] {ex}\n\n");
+            var path = System.IO.Path.Combine(dir, "crash.log");
+            var fi = new System.IO.FileInfo(path);
+            if (fi.Exists && fi.Length > MaxLogBytes)
+            {
+                var prev = path + ".1";
+                System.IO.File.Move(path, prev, overwrite: true);
+            }
+            System.IO.File.AppendAllText(path, line);
         }
         catch { }
     }

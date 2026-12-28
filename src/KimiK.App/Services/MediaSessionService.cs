@@ -12,11 +12,18 @@ public sealed class MediaSessionService : IDisposable
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
 
     private string _lastTrackIdentity = string.Empty; // artist|title (independent of late browser duration!)
+    private DateTimeOffset _trackSwitchedUtc = DateTimeOffset.MinValue;
     private byte[]? _cachedCoverBytes;
     private string _cachedCoverHash = string.Empty;
+    private string _lastRealCoverHash = string.Empty;
     private string _prevTrackCoverHash = string.Empty;
+    private ImageDecoder.ThumbSignature? _lastRealCoverSig;
+    private ImageDecoder.ThumbSignature? _prevTrackCoverSig;
     private bool _hasRealCoverForTrack;
+    private bool _artAcceptedFromStaleFallback;
     private bool _staleArtConfirmed;
+    private volatile bool _mediaPropsDirty = true;
+    private volatile bool _refreshPending;
     private DateTimeOffset _monotonicAnchorUtc = DateTimeOffset.UtcNow;
     private TimeSpan _monotonicAnchorPos = TimeSpan.Zero;
     private MediaPlaybackState _lastStatus = MediaPlaybackState.Stopped;
@@ -42,15 +49,6 @@ public sealed class MediaSessionService : IDisposable
             StatusMessage?.Invoke($"Windows media controls unavailable: {ex.Message}");
         }
     }
-
-    private static bool IsBrowserSession(string? sourceAppId) =>
-        !string.IsNullOrEmpty(sourceAppId) && (
-            sourceAppId.Contains("chrome", StringComparison.OrdinalIgnoreCase) ||
-            sourceAppId.Contains("msedge", StringComparison.OrdinalIgnoreCase) ||
-            sourceAppId.Contains("brave", StringComparison.OrdinalIgnoreCase) ||
-            sourceAppId.Contains("opera", StringComparison.OrdinalIgnoreCase) ||
-            sourceAppId.Contains("vivaldi", StringComparison.OrdinalIgnoreCase) ||
-            sourceAppId.Contains("firefox", StringComparison.OrdinalIgnoreCase));
 
     private GlobalSystemMediaTransportControlsSession? PickBestSession()
     {
@@ -91,7 +89,7 @@ public sealed class MediaSessionService : IDisposable
 
         if (_currentSession is not null)
         {
-            _currentSession.MediaPropertiesChanged -= OnSessionChanged;
+            _currentSession.MediaPropertiesChanged -= OnMediaPropertiesChanged;
             _currentSession.PlaybackInfoChanged -= OnSessionChanged;
             _currentSession.TimelinePropertiesChanged -= OnSessionChanged;
         }
@@ -100,10 +98,17 @@ public sealed class MediaSessionService : IDisposable
 
         if (_currentSession is not null)
         {
-            _currentSession.MediaPropertiesChanged += OnSessionChanged;
+            _currentSession.MediaPropertiesChanged += OnMediaPropertiesChanged;
             _currentSession.PlaybackInfoChanged += OnSessionChanged;
             _currentSession.TimelinePropertiesChanged += OnSessionChanged;
         }
+    }
+
+    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    {
+        // Always mark media properties dirty so late artwork swaps are NEVER ignored!
+        _mediaPropsDirty = true;
+        _ = RefreshAsync();
     }
 
     private void OnSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args)
@@ -111,7 +116,7 @@ public sealed class MediaSessionService : IDisposable
         _ = RefreshAsync();
     }
 
-    private void ScheduleBrowserArtRetries()
+    private void ScheduleArtRetries(bool isBrowser)
     {
         try { _artRetryCts?.Cancel(); } catch { }
         var cts = new CancellationTokenSource();
@@ -122,20 +127,25 @@ public sealed class MediaSessionService : IDisposable
         {
             try
             {
-                // Chrome/YT Music frequently keeps the old song's art OR Chrome icon for 0.6s–4s after track change
-                var delays = new[] { 650, 1200, 1800, 2400 };
+                // Players (especially Chrome/YT Music) frequently emit the new song title
+                // BEFORE updating the GSMTC thumbnail (0.5s–4s+ lag).
+                var delays = isBrowser
+                    ? new[] { 450, 750, 1000, 1200, 1400 } // cumulative ~4.8s
+                    : new[] { 450, 750, 1000 };            // cumulative ~2.2s
+
                 for (int i = 0; i < delays.Length; i++)
                 {
                     await Task.Delay(delays[i], token);
                     if (_disposed || token.IsCancellationRequested)
                         return;
 
-                    // On the final retry, allow accepting same-hash art (handles consecutive tracks from the same album!)
+                    // On the final retry, allow accepting same-hash art (handles consecutive tracks from the same album)
+                    // while keeping _artAcceptedFromStaleFallback=true so a late real cover still replaces it!
                     if (i == delays.Length - 1)
                         _staleArtConfirmed = true;
 
                     await RefreshAsync();
-                    if (_hasRealCoverForTrack)
+                    if (_hasRealCoverForTrack && !_artAcceptedFromStaleFallback)
                         return;
                 }
             }
@@ -154,9 +164,36 @@ public sealed class MediaSessionService : IDisposable
         if (_disposed)
             return;
 
-        if (!await _refreshLock.WaitAsync(0))
+        // Never silently drop MediaPropertiesChanged or art-retry events while a refresh is in flight!
+        _refreshPending = true;
+        bool acquired;
+        try
+        {
+            acquired = await _refreshLock.WaitAsync(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        if (!acquired)
             return;
 
+        try
+        {
+            while (_refreshPending && !_disposed)
+            {
+                _refreshPending = false;
+                await RefreshOnceAsync();
+            }
+        }
+        finally
+        {
+            try { _refreshLock.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private async Task RefreshOnceAsync()
+    {
         try
         {
             var session = PickBestSession();
@@ -168,6 +205,9 @@ public sealed class MediaSessionService : IDisposable
                 _cachedCoverBytes = null;
                 _cachedCoverHash = string.Empty;
                 _hasRealCoverForTrack = false;
+                _artAcceptedFromStaleFallback = false;
+                _staleArtConfirmed = false;
+                _mediaPropsDirty = false;
                 UpdateTrack(TrackInfo.Empty);
                 return;
             }
@@ -182,7 +222,7 @@ public sealed class MediaSessionService : IDisposable
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
             string sourceAppId = session.SourceAppUserModelId ?? string.Empty;
-            bool isBrowser = IsBrowserSession(sourceAppId);
+            bool isBrowser = ImageDecoder.IsBrowserApp(sourceAppId);
 
             string title = props?.Title ?? string.Empty;
             string artist = props?.Artist ?? string.Empty;
@@ -215,7 +255,7 @@ public sealed class MediaSessionService : IDisposable
                 : nowUtc;
 
             // Track identity excludes duration so Chrome reporting 0s initially doesn't trigger a false track switch
-            string trackIdentity = $"{artist.Trim().ToLowerInvariant()}|{title.Trim().ToLowerInvariant()}";
+            string trackIdentity = TrackInfo.BuildIdentityKey(artist, title);
             bool trackSwitched = trackIdentity != _lastTrackIdentity;
             bool statusChanged = status != _lastStatus;
 
@@ -254,44 +294,90 @@ public sealed class MediaSessionService : IDisposable
             _lastStatus = status;
             if (trackSwitched)
             {
-                _prevTrackCoverHash = _cachedCoverHash;
+                // Preserve the last *real* cover hash across rapid skips (A -> B -> C)
+                // so empty placeholder B never blinds stale-art detection on C!
+                if (!string.IsNullOrEmpty(_lastRealCoverHash))
+                {
+                    _prevTrackCoverHash = _lastRealCoverHash;
+                    _prevTrackCoverSig = _lastRealCoverSig;
+                }
                 _lastTrackIdentity = trackIdentity;
+                _trackSwitchedUtc = nowUtc;
                 _hasRealCoverForTrack = false;
+                _artAcceptedFromStaleFallback = false;
                 _staleArtConfirmed = false;
                 _cachedCoverBytes = null;
                 _cachedCoverHash = string.Empty;
-                if (isBrowser)
-                    ScheduleBrowserArtRetries();
+                ScheduleArtRetries(isBrowser);
             }
 
-            // Re-read thumbnail while browser hasn't given us verified new album art yet
-            bool shouldFetchArt = trackSwitched || !_hasRealCoverForTrack || (isBrowser && props?.Thumbnail is not null && _cachedCoverBytes is null);
+            bool propsDirty = _mediaPropsDirty;
+            _mediaPropsDirty = false;
+            bool withinWatchWindow = (nowUtc - _trackSwitchedUtc) < (isBrowser ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(6));
+
+            // Re-read thumbnail on track switch, MediaPropertiesChanged, missing art, or bounded watch window
+            // (stops polling every 1.5s on same-album tracks once the window elapses; MediaPropertiesChanged still fires!)
+            bool shouldFetchArt = trackSwitched ||
+                                  propsDirty ||
+                                  !_hasRealCoverForTrack ||
+                                  (withinWatchWindow && !string.IsNullOrEmpty(_prevTrackCoverHash) && _cachedCoverHash == _prevTrackCoverHash);
+
             if (shouldFetchArt && props?.Thumbnail is not null)
             {
                 var candidate = await ReadThumbnailAsync(props.Thumbnail);
                 if (candidate is not null && candidate.Length > 0)
                 {
                     string hash = Convert.ToHexString(SHA256.HashData(candidate));
-                    bool isFallbackIcon = ImageDecoder.IsLikelyBrowserFallbackIcon(candidate, sourceAppId);
-                    bool isStalePrevArt = isBrowser && !_staleArtConfirmed &&
-                                          _prevTrackCoverHash.Length > 0 && hash == _prevTrackCoverHash;
+                    // Decode once with SKCodec dimension bounds (prevents decompression-bomb OOM & 3x decode waste!)
+                    using var decoded = ImageDecoder.DecodeBoundedBitmap(candidate);
+                    if (decoded is not null)
+                    {
+                        bool isFallbackIcon = ImageDecoder.IsLikelyBrowserFallbackIcon(decoded, sourceAppId);
+                        var sig = ImageDecoder.ComputeThumbSignature(decoded);
+                        bool matchesPrevExact = _prevTrackCoverHash.Length > 0 && hash == _prevTrackCoverHash;
+                        bool matchesPrevVisual = sig.HasValue && _prevTrackCoverSig.HasValue &&
+                                                 ImageDecoder.AreSignaturesSimilar(sig.Value, _prevTrackCoverSig.Value);
+                        bool isSameAsPrev = matchesPrevExact || matchesPrevVisual;
 
-                    if (!isFallbackIcon && !isStalePrevArt)
-                    {
-                        // Center-crop widescreen/pillarboxed YouTube Music thumbnails neatly to crisp square cover art
-                        var cleaned = isBrowser ? ImageDecoder.NormalizeSquareCoverArt(candidate) : candidate;
-                        if (hash != _cachedCoverHash)
+                        if (isFallbackIcon)
                         {
-                            _cachedCoverBytes = cleaned;
-                            _cachedCoverHash = hash;
+                            if (!_hasRealCoverForTrack)
+                            {
+                                _cachedCoverBytes = null;
+                                _cachedCoverHash = string.Empty;
+                            }
                         }
-                        _hasRealCoverForTrack = true;
-                    }
-                    else if (isBrowser && !_hasRealCoverForTrack)
-                    {
-                        // Reject Chrome icon or stale previous-song thumbnail until YT Music swaps in the new cover
-                        _cachedCoverBytes = null;
-                        _cachedCoverHash = string.Empty;
+                        else if (isSameAsPrev && !_staleArtConfirmed)
+                        {
+                            // Reject stale previous-song artwork while the player finishes swapping in the new cover
+                            if (!_hasRealCoverForTrack)
+                            {
+                                _cachedCoverBytes = null;
+                                _cachedCoverHash = string.Empty;
+                            }
+                        }
+                        else
+                        {
+                            // Center-crop widescreen/pillarboxed browser thumbnails neatly to crisp square cover art
+                            var cleaned = isBrowser ? ImageDecoder.NormalizeSquareCoverArt(decoded, candidate) : candidate;
+                            if (hash != _cachedCoverHash)
+                            {
+                                _cachedCoverBytes = cleaned;
+                                _cachedCoverHash = hash;
+                            }
+                            if (!isSameAsPrev)
+                            {
+                                _lastRealCoverHash = hash;
+                                _lastRealCoverSig = sig;
+                                _artAcceptedFromStaleFallback = false;
+                            }
+                            else
+                            {
+                                // Accepted only after retries confirmed same cover (same-album track or very slow player)
+                                _artAcceptedFromStaleFallback = true;
+                            }
+                            _hasRealCoverForTrack = true;
+                        }
                     }
                 }
             }
@@ -316,10 +402,6 @@ public sealed class MediaSessionService : IDisposable
         catch (Exception ex)
         {
             StatusMessage?.Invoke($"Media read warning: {ex.Message}");
-        }
-        finally
-        {
-            try { _refreshLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -441,6 +523,7 @@ public sealed class MediaSessionService : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _refreshPending = false;
         try { _artRetryCts?.Cancel(); } catch { }
         AttachSession(null);
         if (_manager is not null)
@@ -448,6 +531,6 @@ public sealed class MediaSessionService : IDisposable
             _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
             _manager.SessionsChanged -= OnSessionsChanged;
         }
-        _refreshLock.Dispose();
+        // Intentionally avoid disposing _refreshLock while a background refresh could still be unwinding
     }
 }

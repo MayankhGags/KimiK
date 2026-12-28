@@ -23,22 +23,13 @@ public sealed class VinylPlaybackState : IDisposable
 
     public float SpinAngleDegrees { get; private set; }
     public float AngularVelocity { get; private set; }
-    public float TonearmProgress { get; private set; }
     public float TrackProgress { get; private set; }
     public float Pulse { get; private set; }
     public float TimeSeconds { get; private set; }
     public bool IsPlaying { get; private set; }
     public string ActiveLyricLine { get; private set; } = string.Empty;
-    public string PreviousLyricLine { get; private set; } = string.Empty;
 
-    public bool IsCoasting
-    {
-        get
-        {
-            float targetArm = IsPlaying ? (0.04f + TrackProgress * 0.94f) : 0f;
-            return AngularVelocity > 0.6f || MathF.Abs(TonearmProgress - targetArm) > 0.004f;
-        }
-    }
+    public bool IsCoasting => AngularVelocity > 0.6f;
 
     public void UpdateTrack(TrackInfo track)
     {
@@ -62,7 +53,7 @@ public sealed class VinylPlaybackState : IDisposable
         }
     }
 
-    public void StepFrame(float pulse, float trackProgress, bool isPlaying, string activeLine, string prevLine, float timeSeconds)
+    public void StepFrame(float pulse, float trackProgress, bool isPlaying, string activeLine, float timeSeconds)
     {
         float dt = TextLayoutHelpers.ComputeDeltaSeconds(ref _lastTime, timeSeconds);
         TimeSeconds = timeSeconds;
@@ -70,16 +61,11 @@ public sealed class VinylPlaybackState : IDisposable
         TrackProgress = Math.Clamp(trackProgress, 0f, 1f);
         IsPlaying = isPlaying;
         ActiveLyricLine = activeLine;
-        PreviousLyricLine = prevLine;
 
         // Realistic 33 1/3 RPM platter inertia (185 deg/s target speed)
         float targetVel = isPlaying ? 185f : 0f;
         AngularVelocity += (targetVel - AngularVelocity) * (1f - MathF.Exp(-dt * (isPlaying ? 3.2f : 2.1f)));
         SpinAngleDegrees = (SpinAngleDegrees + AngularVelocity * dt) % 360f;
-
-        // Smooth pivoting tonearm motion
-        float targetArm = isPlaying ? (0.04f + TrackProgress * 0.94f) : 0f;
-        TonearmProgress += (targetArm - TonearmProgress) * (1f - MathF.Exp(-dt * 4.5f));
     }
 
     public void ResetClock() => _lastTime = 0f;
@@ -93,11 +79,9 @@ public sealed class VinylPlaybackState : IDisposable
             CoverBitmap,
             _recentCovers,
             SpinAngleDegrees,
-            TonearmProgress,
             TrackProgress,
             IsPlaying,
             ActiveLyricLine,
-            PreviousLyricLine,
             settings.AudioReactiveEnabled ? Pulse : 0f,
             TimeSeconds,
             (float)Math.Clamp(settings.CozyWarmth, 0.0, 1.0),
